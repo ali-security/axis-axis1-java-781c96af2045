@@ -1,0 +1,169 @@
+name: build
+
+# Axis 1.4 has no upstream CI; this workflow reproduces the release build:
+# Sun J2SDK 1.4.2 + Apache Ant 1.6.5 (the toolchain named in the published
+# jar's MANIFEST), `ant compile` for axis.jar and the project's `ant junit`
+# unit suite (every test/**/PackageTests, minus upstream's
+# junit-exclude-tests.txt).
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Space-separated JUnit test classes to run instead of the full suite"
+        required: false
+        default: ""
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TOOLS: /home/runner/axis-tools
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache toolchain and optional dependency jars
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: /home/runner/axis-tools/dl
+          key: axis-tools-${{ runner.os }}-${{ runner.arch }}-j2sdk1.4.2_04-ant1.6.5-v1
+
+      - name: Download toolchain and optional dependency jars
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$TOOLS/dl"
+          cd "$TOOLS/dl"
+          curl -sSfL -o j2sdk-1_4_2_04-linux-i586.bin https://mirror.cs.princeton.edu/pub/mirrors/slackware/slackware-10.0/source/d/j2sdk/j2sdk-1_4_2_04-linux-i586.bin
+          curl -sSfL -o apache-ant-1.6.5-bin.tar.gz https://archive.apache.org/dist/ant/binaries/apache-ant-1.6.5-bin.tar.gz
+          M=https://repo.maven.apache.org/maven2
+          for p in \
+            junit/junit/3.8.1/junit-3.8.1.jar \
+            javax/servlet/servlet-api/2.3/servlet-api-2.3.jar \
+            javax/activation/activation/1.1/activation-1.1.jar \
+            javax/mail/mail/1.4/mail-1.4.jar \
+            org/apache/geronimo/specs/geronimo-jms_1.1_spec/1.0/geronimo-jms_1.1_spec-1.0.jar \
+            commons-net/commons-net/1.4.1/commons-net-1.4.1.jar \
+            castor/castor/0.9.5.4/castor-0.9.5.4.jar \
+            com/hynnet/jimi-pro/1.0.0/jimi-pro-1.0.0.jar \
+            bsf/bsf/2.3.0/bsf-2.3.0.jar ; do
+            curl -sSfL -o "$(basename "$p")" "$M/$p"
+          done
+          sha256sum -c - <<'EOF'
+          c21c7dcfbf70db08d4853815d8a8970e1f2eb9400dc9e3dff42ec27a6f69e88b  j2sdk-1_4_2_04-linux-i586.bin
+          5c1a0114742cd2a4bff14c1234e6e30a1f6f3189779df7e535f6950be6b3fea0  apache-ant-1.6.5-bin.tar.gz
+          b58e459509e190bed737f3592bc1950485322846cf10e78ded1d065153012d70  junit-3.8.1.jar
+          8478b902d0815ed066db860fb14cc5d404548d4b6348ab930b46270fcddeba68  servlet-api-2.3.jar
+          2881c79c9d6ef01c58e62beea13e9d1ac8b8baa16f2fc198ad6e6776defdcdd3  activation-1.1.jar
+          96868f82264ebd9b7d41f04d78cbe87ab75d68a7bbf8edfb82416aabe9b54b6c  mail-1.4.jar
+          293180afed47a7276b2180cd37baf2c89d41452b982d8b9b11fb0271303e1bc1  geronimo-jms_1.1_spec-1.0.jar
+          05a3611dedf90d0ab3e8ed83dec4ee49200148c09425437eb9348562fde7d83c  commons-net-1.4.1.jar
+          d82fd6e84f43250788a1dd67aee4187ce8f93fe0fc74981250170a4d25006722  castor-0.9.5.4.jar
+          2daa19a17081ca52c01901d695ebd91c20d04040b46cf9699538d3bb8ef9ec26  jimi-pro-1.0.0.jar
+          df59c152a2a217fc8904a496b7366d7a1f0cefbb525823ab86eb7ef3448c7045  bsf-2.3.0.jar
+          EOF
+
+      - name: Install J2SDK 1.4.2 and Ant 1.6.5
+        run: |
+          set -euo pipefail
+          # The J2SDK 1.4.2 Linux build is 32-bit only.
+          if [ ! -e /lib/ld-linux.so.2 ]; then
+            sudo apt-get update -q && sudo apt-get install -y -q libc6-i386
+          fi
+          cd "$TOOLS"
+          # The .bin is a shell header + zip; fix the zip offsets, extract, then
+          # unpack the jars the installer ships packed (as its own script does).
+          cp dl/j2sdk-1_4_2_04-linux-i586.bin j2sdk.zip
+          zip -q -A j2sdk.zip
+          unzip -q j2sdk.zip
+          JH="$TOOLS/j2sdk1.4.2_04"
+          chmod +x "$JH"/bin/* "$JH"/jre/bin/* "$JH"/lib/unpack
+          for j in lib/tools jre/lib/rt jre/lib/jsse jre/lib/charsets jre/lib/ext/localedata jre/lib/plugin jre/javaws/javaws; do
+            "$JH/lib/unpack" "$JH/$j.pack" "$JH/$j.jar"
+            rm "$JH/$j.pack"
+          done
+          tar -xzf dl/apache-ant-1.6.5-bin.tar.gz
+          # Ant 1.6's <junit> task needs junit.jar in ANT_HOME/lib.
+          cp dl/junit-3.8.1.jar "$TOOLS/apache-ant-1.6.5/lib/"
+          echo "JAVA_HOME=$JH" >> "$GITHUB_ENV"
+          echo "ANT_HOME=$TOOLS/apache-ant-1.6.5" >> "$GITHUB_ENV"
+          echo "$JH/bin" >> "$GITHUB_PATH"
+          echo "$TOOLS/apache-ant-1.6.5/bin" >> "$GITHUB_PATH"
+
+      - name: Provide optional dependencies in lib/
+        # build.xml compiles the optional Axis components (servlet, attachments,
+        # JMS, mail, Castor, Jimi, BSF) only when their APIs are on the
+        # classpath; the published axis.jar contains all of them.
+        run: |
+          set -euo pipefail
+          for j in junit-3.8.1 servlet-api-2.3 activation-1.1 mail-1.4 geronimo-jms_1.1_spec-1.0 commons-net-1.4.1 castor-0.9.5.4 jimi-pro-1.0.0 bsf-2.3.0; do
+            cp "$TOOLS/dl/$j.jar" lib/
+          done
+          java -version
+          ant -version
+
+      - name: Build axis.jar
+        run: ant compile
+
+      - name: Run tests
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TEST_FILTER" ]; then
+            ant junit
+          else
+            ant buildJunit
+            CP=build/classes
+            for j in lib/*.jar lib/endorsed/*.jar test/lib/*.jar; do CP="$CP:$j"; done
+            for t in $TEST_FILTER; do
+              case "$t" in
+                *.*) cls="$t" ;;
+                *) f=$(cd build/classes && find . -name "$t.class" | head -1)
+                   if [ -z "$f" ]; then echo "No compiled test class named $t"; exit 1; fi
+                   cls=$(echo "${f#./}" | sed 's#\.class$##; s#/#.#g') ;;
+              esac
+              echo "== Running $cls"
+              java -cp "$CP" junit.textui.TestRunner "$cls"
+            done
+          fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          python3 -I - <<'EOF'
+          import glob, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("test-reports/TEST-*.xml"))
+          tot = {"tests": 0, "failures": 0, "errors": 0}
+          for f in files:
+              r = ET.parse(f).getroot()
+              n = {k: int(r.get(k, 0)) for k in tot}
+              for k in tot:
+                  tot[k] += n[k]
+              print(f"{r.get('name')}: tests={n['tests']} failures={n['failures']} errors={n['errors']}")
+              for tc in r.iter("testcase"):
+                  for kind in ("failure", "error"):
+                      if tc.find(kind) is not None:
+                          print(f"  {kind.upper()}: {tc.get('classname')}.{tc.get('name')}")
+          passed = tot["tests"] - tot["failures"] - tot["errors"]
+          print(f"JUnit summary: {len(files)} suites, {tot['tests']} tests run, {passed} passed, "
+                f"{tot['failures']} failures, {tot['errors']} errors, 0 skipped")
+          print("Not run (upstream junit-exclude-tests.txt, 'Test Cases that should work ideally, but currently fail'):")
+          for line in open("junit-exclude-tests.txt"):
+              line = line.strip()
+              if line and not line.startswith("#"):
+                  print(f"  excluded by upstream: {line}")
+          EOF
+
+      - name: Stage release jar
+        run: |
+          mkdir -p release-out
+          cp build/lib/axis.jar release-out/axis-1.4.jar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: axis-1.4
+          path: release-out/axis-1.4.jar
+          if-no-files-found: error
